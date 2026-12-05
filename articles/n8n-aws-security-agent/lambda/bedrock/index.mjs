@@ -56,6 +56,17 @@ const client = new BedrockRuntimeClient({
   maxAttempts: 5
 });
 
+// 上限で切れた要約は切れたと書き添え、本文が無いときは応答のJSONでなく停止理由を返す
+function summaryOf(parsed) {
+  const text = (parsed.content || [])
+    .filter((b) => b.type === "text")
+    .map((b) => b.text)
+    .join("");
+  if (!text) return `要約を作れませんでした（stop_reason: ${parsed.stop_reason}）`;
+  if (parsed.stop_reason !== "max_tokens") return text;
+  return `${text}\n\n_出力の上限（MAX_TOKENS）に達したため、要約は途中までです。_`;
+}
+
 export const handler = async (event) => {
   const finding = event.finding || {};
   const investigation = event.investigation || {};
@@ -78,11 +89,6 @@ export const handler = async (event) => {
     })
   );
 
-  const text = new TextDecoder().decode(response.body);
-  const parsed = JSON.parse(text);
-  const summary =
-    (parsed.content && parsed.content[0] && parsed.content[0].text) ||
-    JSON.stringify(parsed);
-
+  const summary = summaryOf(JSON.parse(new TextDecoder().decode(response.body)));
   return { summary, modelId: MODEL_ID };
 };
