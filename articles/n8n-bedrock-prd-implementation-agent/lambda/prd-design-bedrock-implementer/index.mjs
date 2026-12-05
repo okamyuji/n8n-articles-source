@@ -173,6 +173,14 @@ async function applyFile(token, owner, repo, branch, file, message) {
   };
 }
 
+// 途中で切れたJSONを解析させず、上限に達したことを理由として返す
+function modelTextOf(parsed) {
+  if (parsed.stop_reason === "max_tokens") {
+    throw new Error(`Bedrock output hit MAX_TOKENS (${MAX_TOKENS}); raise MAX_TOKENS or narrow the task`);
+  }
+  return parsed.content?.[0]?.text || "";
+}
+
 function parseBedrockJson(text) {
   const cleaned = text
     .replace(/^```(?:json)?\s*/i, "")
@@ -192,7 +200,7 @@ function parseBedrockJson(text) {
   }
 }
 
-export const handler = async (event) => {
+function repositoryOf(event) {
   const required = [
     "task_title",
     "prd_markdown",
@@ -207,7 +215,10 @@ export const handler = async (event) => {
   if (!owner || !repo) {
     throw new Error("target_repository must be owner/repo");
   }
+  return { owner, repo };
+}
 
+async function requestPlan(event) {
   const userPrompt = JSON.stringify(
     {
       task_title: event.task_title,
@@ -238,37 +249,39 @@ export const handler = async (event) => {
     })
   );
   const respText = new TextDecoder().decode(response.body);
-  const parsed = JSON.parse(respText);
-  const modelText =
-    (parsed.content && parsed.content[0] && parsed.content[0].text) || "";
-  const plan = parseBedrockJson(modelText);
+  const plan = parseBedrockJson(modelTextOf(JSON.parse(respText)));
   if (!Array.isArray(plan.files) || plan.files.length === 0) {
     throw new Error("Bedrock returned no files");
   }
+  return plan;
+}
 
-  const token = await getGithubToken();
+function rejectionOf(file) {
+  if (!file.path || !file.operation) {
+    return { path: file.path || "?", error: "missing path or operation" };
+  }
+  if (!["create", "update", "delete"].includes(file.operation)) {
+    return { path: file.path, error: `unsupported operation: ${file.operation}` };
+  }
+  const pathError = validatePath(file.path);
+  if (pathError) {
+    return {
+      path: file.path,
+      error: `path rejected: ${pathError}`,
+      rationale: file.rationale || null
+    };
+  }
+  return null;
+}
+
+async function applyPlan(token, { owner, repo }, event, plan) {
   const safeTitle = String(event.task_title).slice(0, 60);
   const commitMessage = `feat: ${safeTitle} (Bedrock implementation)`;
   const results = [];
   for (const file of plan.files) {
-    if (!file.path || !file.operation) {
-      results.push({ path: file.path || "?", error: "missing path or operation" });
-      continue;
-    }
-    if (!["create", "update", "delete"].includes(file.operation)) {
-      results.push({
-        path: file.path,
-        error: `unsupported operation: ${file.operation}`
-      });
-      continue;
-    }
-    const pathError = validatePath(file.path);
-    if (pathError) {
-      results.push({
-        path: file.path,
-        error: `path rejected: ${pathError}`,
-        rationale: file.rationale || null
-      });
+    const rejected = rejectionOf(file);
+    if (rejected) {
+      results.push(rejected);
       continue;
     }
     try {
@@ -285,6 +298,14 @@ export const handler = async (event) => {
       results.push({ path: file.path, error: e.message });
     }
   }
+  return results;
+}
+
+export const handler = async (event) => {
+  const target = repositoryOf(event);
+  const plan = await requestPlan(event);
+  const token = await getGithubToken();
+  const results = await applyPlan(token, target, event, plan);
 
   return {
     summary_markdown: plan.summary_markdown || "(summary missing)",
